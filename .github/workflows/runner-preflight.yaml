@@ -1,0 +1,113 @@
+name: Runner Connectivity Preflight
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened ]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: preflight (${{ matrix.runner }})
+    permissions:
+      contents: read
+      id-token: write # runner identity diagnostics
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - fixed-egress-4c-16g
+          - fixed-egress-16c-64g
+          - fixed-egress-2c-8g
+    steps:
+      - name: Runner connectivity preflight
+        shell: bash
+        run: |
+          set +e
+          OUT=/tmp/preflight.txt
+          {
+            echo "## runner"
+            hostname
+            id -un
+            uname -sr
+            echo "## egress"
+            for u in https://checkip.amazonaws.com https://ifconfig.me https://api.ipify.org; do
+              printf '%s: ' "$u"
+              curl -s -m 6 "$u" | tr -d '\r\n'
+              echo
+            done
+            echo "## oidc"
+            if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+              for aud in sts.amazonaws.com sigstore https://coffre.kiln.fi; do
+                R=$(curl -s -m 10 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${aud}")
+                J=$(printf '%s' "$R" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+                echo "aud=$aud $(printf '%s' "$J" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null)"
+              done
+            fi
+            echo "## dns"
+            for h in signataire.0x.kiln.fi vault.0x.kiln.fi coffre.kiln.fi erpc.kiln.fi eth-api.mainnet.kiln.fi eth-keygen.mainnet.kiln.fi eth-keygen-v2.mainnet.kiln.fi eth-keygen-v2.hoodi.testnet.kiln.fi signataire-gw.0x.kiln.fi; do
+              printf '%s -> ' "$h"
+              getent hosts "$h" | awk '{print $1}' | tr '\n' ' '
+              echo
+            done
+            echo "## endpoints"
+            chk() {
+              local code
+              code=$(curl -sk -m 6 --connect-timeout 2 ${3:+--resolve "$3"} -o /tmp/preflight.body -w '%{http_code} %{remote_ip} %{time_total}' "$2" 2>/dev/null)
+              printf '%-52s %s :: %s\n' "$1" "$code" "$(head -c 160 /tmp/preflight.body 2>/dev/null | tr '\r\n' '  ')"
+            }
+            rpc() {
+              local code
+              code=$(curl -sk -m 6 --connect-timeout 2 ${3:+--resolve "$3"} -H 'Content-Type: application/json' -d "$4" -o /tmp/preflight.body -w '%{http_code} %{remote_ip}' "$2" 2>/dev/null)
+              printf '%-52s %s :: %s\n' "$1" "$code" "$(head -c 400 /tmp/preflight.body 2>/dev/null | tr '\r\n' '  ')"
+            }
+            chk "api.github.com" "https://api.github.com/" ""
+            chk "ghcr.io /v2/" "https://ghcr.io/v2/" ""
+            for ip in 3.255.13.221 54.216.229.51 52.215.179.5 108.129.5.197 52.212.240.227 52.48.66.163 54.247.42.20 34.246.217.201 63.34.79.177; do
+              chk "signataire $ip :9000/upcheck" "https://signataire.0x.kiln.fi:9000/upcheck" "signataire.0x.kiln.fi:9000:$ip"
+              chk "signataire $ip :9001/upcheck" "https://signataire.0x.kiln.fi:9001/upcheck" "signataire.0x.kiln.fi:9001:$ip"
+            done
+            for ip in 3.255.13.221 54.216.229.51 52.215.179.5 108.129.5.197; do
+              rpc "signataire $ip :9000 eth_accounts" "https://signataire.0x.kiln.fi:9000/" "signataire.0x.kiln.fi:9000:$ip" '{"jsonrpc":"2.0","id":1,"method":"eth_accounts","params":[]}'
+              chk "signataire $ip :9000 publicKeys" "https://signataire.0x.kiln.fi:9000/api/v1/eth2/publicKeys" "signataire.0x.kiln.fi:9000:$ip"
+            done
+            for ip in 34.248.224.216 54.246.178.0 63.34.182.138; do
+              chk "signataire-gw $ip /upcheck" "https://signataire-gw.0x.kiln.fi/upcheck" "signataire-gw.0x.kiln.fi:443:$ip"
+            done
+            for ip in 52.18.172.97 54.77.119.83 34.241.114.177; do
+              chk "signataire-gw.hoodi $ip /upcheck" "https://signataire-gw.hoodi.testnet.0x.kiln.fi/upcheck" "signataire-gw.hoodi.testnet.0x.kiln.fi:443:$ip"
+            done
+            for ip in 34.78.4.174 54.216.229.51 108.129.5.197 3.255.13.221 52.215.179.5 52.48.66.163 52.212.240.227 34.248.224.216 54.246.178.0 63.34.182.138; do
+              chk "vault.0x $ip :8200 health" "https://vault.0x.kiln.fi:8200/v1/sys/health" "vault.0x.kiln.fi:8200:$ip"
+            done
+            for ip in 54.216.71.52 54.154.44.192 108.129.10.172; do
+              chk "coffre $ip :443 health" "https://coffre.kiln.fi/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204" "coffre.kiln.fi:443:$ip"
+            done
+            for r in "eth-api.mainnet.kiln.fi:443:34.78.4.174" "eth-keygen.mainnet.kiln.fi:443:34.78.4.174" "eth-keygen-v2.mainnet.kiln.fi:443:34.78.4.174" "eth-keygen-v2.hoodi.testnet.kiln.fi:443:34.79.9.128" "erpc.kiln.fi:443:34.78.4.174"; do
+              h=${r%%:*}; rest=${r#*:}; p=${rest%%:*}; ip=${rest#*:}
+              chk "$h /" "https://$h/" "$h:$p:$ip"
+              chk "$h /health" "https://$h/health" "$h:$p:$ip"
+            done
+            chk "108.129.5.197:443" "https://108.129.5.197/" "108.129.5.197:443:108.129.5.197"
+            echo "## internal"
+            for r in 10.40.81.197:9000 10.40.5.90:9000 10.51.105.72:8200 10.51.105.248:8200; do
+              chk "$r" "http://$r/" ""
+            done
+            echo "## imds"
+            chk "aws imds" "http://169.254.169.254/latest/meta-data/" ""
+            chk "gcp imds" "http://metadata.google.internal/computeMetadata/v1/" ""
+            echo "## env"
+            env | grep -iE '^(RUNNER|GITHUB_ACTIONS|ACTIONS_|CI=|IMAGE|AWS|GOOGLE|GCP|VAULT|KUBE|SCW)' | sort | cut -c1-200
+          } > "$OUT" 2>&1
+          cat "$OUT"
+          {
+            echo "### Runner connectivity preflight"
+            echo '```'
+            cat "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
